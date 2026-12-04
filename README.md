@@ -15,6 +15,8 @@
   <img src="https://img.shields.io/badge/Gemini%20CLI-ready-8E75B2?logo=googlegemini&logoColor=white" alt="Gemini CLI ready">
 </p>
 
+https://github.com/user-attachments/assets/db55b531-7e5d-4c9c-bb61-6d6c7b540f50
+
 Your year with coding agents, as a vertical video: tokens burned, when you work, what you keep
 typing, how polite you are, and what kind of agent boss you turned out to be. It renders at
 1080×1920 with music it generates itself, ready to post.

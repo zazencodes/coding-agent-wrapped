@@ -1,0 +1,5 @@
+# Everything personal lives in private/: your sessions, stats, story, music and renders.
+private/
+node_modules/
+__pycache__/
+.venv/

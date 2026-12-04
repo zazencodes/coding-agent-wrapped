@@ -1,0 +1,426 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: "Geist"; src: url("fonts/Geist-Variable.woff2") format("woff2"); font-weight: 100 900; }
+  @font-face { font-family: "Geist Mono"; src: url("fonts/GeistMono-Variable.woff2") format("woff2"); font-weight: 100 900; }
+  html, body { margin: 0; background: #000; overflow: hidden; }
+  #stage { position: relative; overflow: hidden; font-family: "Geist", sans-serif; }
+  .layer { position: absolute; inset: 0; overflow: hidden; }
+  .abs { position: absolute; }
+  .mono { font-family: "Geist Mono", monospace; }
+  .mask { overflow: hidden; display: block; padding-bottom: 0.04em; }
+  .mask > span { display: inline-block; will-change: transform; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+/* Coding Agent Wrapped: a pure function of time. window.STORY is injected by render.mjs from private/story.json.
+   Card types: intro, number, bars, clock, calendar, words, chat, versus, persona, summary. See PROMPT.md. */
+const story = window.STORY;
+if (!story) throw new Error("window.STORY missing: render through render.mjs");
+const params = new URLSearchParams(location.search);
+const W = Number(params.get("w")), H = Number(params.get("h"));
+if (!W || !H) throw new Error("open through render.mjs, which passes ?w=&h=");
+const u = W / 1080;               // one design pixel at 1080 wide
+const BEAT = 0.5, BAR = 2;        // 120 BPM, matches music.py
+
+const THEMES = [
+  { bg: "#5B2EFF", fg: "#F4FF5A", ink: "#FFFFFF", shape: "#FF7AD9" },
+  { bg: "#FF5A3C", fg: "#14093A", ink: "#FFF4E8", shape: "#F4FF5A" },
+  { bg: "#22D89A", fg: "#0E1036", ink: "#0E1036", shape: "#5B2EFF" },
+  { bg: "#0E1036", fg: "#FF7AD9", ink: "#FFFFFF", shape: "#22D89A" },
+  { bg: "#F4FF5A", fg: "#3B1BD6", ink: "#0E1036", shape: "#FF5A3C" },
+  { bg: "#FF7AD9", fg: "#0E1036", ink: "#0E1036", shape: "#5B2EFF" },
+];
+
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const win = (t, a, b) => clamp((t - a) / (b - a));
+const expo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * x));
+const back = (x) => { const c = 1.9; return 1 + (c + 1) * Math.pow(x - 1, 3) + c * Math.pow(x - 1, 2); };
+const lerp = (a, b, x) => a + (b - a) * x;
+function mulberry32(seed) {
+  return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+function el(tag, style = {}, text) {
+  const e = document.createElement(tag);
+  Object.assign(e.style, style);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+const px = (v) => `${v * u}px`;
+
+function fmt(v, f) {
+  if (f === "compact") {
+    for (const [d, s] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]])
+      if (Math.abs(v) >= d) return (v / d).toFixed(v / d >= 100 ? 0 : 1).replace(/\.0$/, "") + s;
+    return String(Math.round(v));
+  }
+  if (f === "raw") return String(v);
+  return Math.round(v).toLocaleString("en-US");
+}
+
+/* A line of text that rises out of a mask. */
+function rise(text, lt, at, style = {}, dur = 0.55) {
+  const p = expo(win(lt, at, at + dur));
+  const m = el("span", { ...style }); m.className = "mask";
+  const s = el("span", { transform: `translateY(${(1 - p) * 110}%)` }, text);
+  m.appendChild(s);
+  return m;
+}
+/* Mono text that types itself out. */
+function typed(text, lt, at, cps = 38) {
+  const n = Math.floor(clamp((lt - at) * cps, 0, text.length));
+  const caret = lt > at && (n < text.length || Math.floor(lt * 2) % 2 === 0) ? "▌" : "";
+  return text.slice(0, n) + caret;
+}
+
+const stage = document.getElementById("stage");
+stage.style.width = `${W}px`; stage.style.height = `${H}px`;
+
+/* Timeline: each card is a whole number of bars. */
+let acc = 0;
+const cards = story.cards.map((c, i) => { const s = acc; acc += c.bars * BAR; return { ...c, i, start: s, dur: c.bars * BAR }; });
+window.FILM = { fps: 30, duration: acc + 1.5 };
+window.CARDS = cards.map((c) => ({ type: c.type, start: c.start, dur: c.dur }));
+
+/* ---------- background shapes ---------- */
+function shapes(card, lt, th) {
+  const g = el("div"); g.className = "layer";
+  const r = mulberry32(card.i * 97 + 13);
+  const kinds = ["ring", "disc", "stripe", "star", "squig"];
+  for (let k = 0; k < 4; k++) {
+    const kind = kinds[Math.floor(r() * kinds.length)];
+    const size = (220 + r() * 300) * u;
+    const side = k % 2 === 0 ? -1 : 1;                      // keep shapes in the side gutters, half off-screen
+    const x0 = side < 0 ? -size * (0.32 + r() * 0.1) : W + size * (0.05 + r() * 0.2) - size / 2;  // left edge barely peeks in: text is left-aligned
+    const y0 = H * (0.12 + (k / 4) * 0.8 + r() * 0.12);
+    const drift = (r() - 0.5) * 60 * u;
+    const rot = (r() - 0.5) * 40 * lt + r() * 360;
+    const p = expo(win(lt, 0.1 + k * 0.12, 0.9 + k * 0.12));
+    const scale = p;
+    const s = el("div", { position: "absolute", left: `${x0 - size / 2 + drift * lt / 4}px`, top: `${y0 - size / 2 - drift * lt / 6}px`,
+      width: `${size}px`, height: `${size}px`, transform: `rotate(${rot}deg) scale(${scale})`, opacity: 0.9 });
+    const c = th.shape;
+    if (kind === "ring") Object.assign(s.style, { borderRadius: "50%", border: `${36 * u}px solid ${c}` });
+    if (kind === "disc") Object.assign(s.style, { borderRadius: "50%", background: c, opacity: 0.55 });
+    if (kind === "stripe") Object.assign(s.style, { height: `${size * 0.22}px`, background: c, borderRadius: `${size}px` });
+    if (kind === "star") { s.style.background = c; s.style.clipPath = "polygon(50% 0,61% 35%,98% 35%,68% 57%,79% 91%,50% 70%,21% 91%,32% 57%,2% 35%,39% 35%)"; }
+    if (kind === "squig") {
+      s.innerHTML = `<svg viewBox="0 0 100 40" width="100%" height="100%"><path d="M2 20 Q 14 2 26 20 T 50 20 T 74 20 T 98 20" fill="none" stroke="${c}" stroke-width="7" stroke-linecap="round"/></svg>`;
+    }
+    g.appendChild(s);
+  }
+  return g;
+}
+
+/* ---------- cards ---------- */
+function frame(th) {
+  const f = el("div", { position: "absolute", left: px(84), right: px(84), top: px(230), bottom: px(200),
+    display: "flex", flexDirection: "column", color: th.ink });
+  return f;
+}
+function kicker(text, lt, th) {
+  return el("div", { fontFamily: "Geist Mono", fontWeight: 600, fontSize: px(38), letterSpacing: "0.02em",
+    color: th.ink, opacity: 0.95, minHeight: px(50), textTransform: "uppercase" }, typed(text || "", lt, 0.25));
+}
+function caption(lines, lt, at, th, size = 58) {
+  const box = el("div", { marginTop: px(90), fontWeight: 700, fontSize: px(size), lineHeight: 1.08, letterSpacing: "-0.02em", color: th.ink });
+  (lines || []).forEach((l, i) => box.appendChild(rise(l, lt, at + i * 0.18)));
+  return box;
+}
+function title(lines, lt, at, th, size = 104) {
+  const box = el("div", { fontWeight: 900, fontSize: px(size), lineHeight: 0.95, letterSpacing: "-0.045em", color: th.fg, marginTop: px(24) });
+  (lines || []).forEach((l, i) => box.appendChild(rise(l, lt, at + i * 0.14)));
+  return box;
+}
+const punchAt = (c) => Math.min(c.dur * 0.45, 3.0);
+
+const CARD = {
+  intro(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    const year = el("div", { fontWeight: 900, fontSize: px(330), lineHeight: 0.82, letterSpacing: "-0.07em", color: th.fg, marginTop: px(60), display: "flex" });
+    String(c.year).split("").forEach((ch, i) => {
+      const p = back(clamp(win(lt, 0.3 + i * BEAT, 0.3 + i * BEAT + 0.45)));
+      year.appendChild(el("span", { display: "inline-block", transform: `translateY(${(1 - p) * -900 * u}px) rotate(${(1 - p) * (i % 2 ? 18 : -18)}deg)` }, ch));
+    });
+    f.appendChild(year);
+    f.appendChild(title(c.title, lt, 2.4, th, 118));
+    const list = el("div", { marginTop: px(90), fontFamily: "Geist Mono", fontSize: px(44), lineHeight: 1.5, color: th.ink });
+    (c.agents || []).forEach((a, i) => {
+      const at = 3.2 + i * 0.35;
+      const row = el("div", { opacity: lt > at ? 1 : 0 }, typed(`$ ${a}`, lt, at, 30));
+      list.appendChild(row);
+    });
+    f.appendChild(list);
+    return f;
+  },
+
+  number(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    const p = expo(win(lt, 0.5, 2.3));
+    const pre = el("div", { fontWeight: 700, fontSize: px(56), color: th.ink });
+    if (c.pre) pre.appendChild(rise(c.pre, lt, 0.4));
+    f.appendChild(pre);
+    const big = el("div", { fontWeight: 900, fontSize: px(c.size || 340), lineHeight: 0.85, letterSpacing: "-0.06em", color: th.fg,
+      whiteSpace: "nowrap" },
+      fmt(c.value * p, c.format || "compact"));
+    f.appendChild(big);
+    if (c.unit) f.appendChild(rise(c.unit, lt, 1.0, { fontWeight: 800, fontSize: px(86), letterSpacing: "-0.03em", color: th.fg, marginTop: px(10) }));
+    f.appendChild(caption(c.caption, lt, punchAt(c), th, 64));
+    return f;
+  },
+
+  bars(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    f.appendChild(title(c.title, lt, 0.4, th, 96));
+    const max = Math.max(...c.items.map((x) => x.value));
+    const list = el("div", { marginTop: px(60), display: "flex", flexDirection: "column", gap: px(30) });
+    c.items.forEach((it, i) => {
+      const at = 1.0 + i * BEAT;
+      const p = expo(win(lt, at, at + 0.9));
+      const row = el("div", { opacity: lt > at ? 1 : 0 });
+      const head = el("div", { display: "flex", justifyContent: "space-between", fontWeight: 800, fontSize: px(50), color: th.ink, marginBottom: px(10) });
+      head.appendChild(el("span", {}, it.label));
+      head.appendChild(el("span", { fontFamily: "Geist Mono", fontWeight: 600 }, fmt(it.value * p, c.format || "compact") + (c.suffix || "")));
+      row.appendChild(head);
+      const track = el("div", { height: px(46), borderRadius: px(23), background: "rgba(0,0,0,0.16)", overflow: "hidden" });
+      track.appendChild(el("div", { height: "100%", width: `${Math.max(1.5, (it.value / max) * 100) * p}%`, borderRadius: px(23), background: i === 0 ? th.fg : th.ink, opacity: i === 0 ? 1 : 0.75 }));
+      row.appendChild(track);
+      if (it.note) row.appendChild(el("div", { fontFamily: "Geist Mono", fontSize: px(34), marginTop: px(8), opacity: 0.9 }, it.note));
+      list.appendChild(row);
+    });
+    f.appendChild(list);
+    f.appendChild(caption(c.caption, lt, punchAt(c) + 0.5, th, 54));
+    return f;
+  },
+
+  clock(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    f.appendChild(title(c.title, lt, 0.4, th, 96));
+    const size = 780 * u, cx = size / 2, r0 = 120 * u, r1 = size / 2 - 50 * u;
+    const max = Math.max(...c.hours);
+    const peak = c.hours.indexOf(max);
+    const sweep = expo(win(lt, 0.8, 2.6)) * 24;
+    let svg = `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">`;
+    for (let h = 0; h < 24; h++) {
+      if (h > sweep) continue;
+      const a0 = (h / 24) * 2 * Math.PI - Math.PI / 2 + 0.02, a1 = ((h + 1) / 24) * 2 * Math.PI - Math.PI / 2 - 0.02;
+      const rr = r0 + (r1 - r0) * Math.sqrt(c.hours[h] / max) * 1;
+      const P = (a, r) => `${cx + Math.cos(a) * r},${cx + Math.sin(a) * r}`;
+      svg += `<path d="M${P(a0, r0)} L${P(a0, rr)} A${rr},${rr} 0 0 1 ${P(a1, rr)} L${P(a1, r0)} A${r0},${r0} 0 0 0 ${P(a0, r0)}Z" fill="${h === peak ? th.fg : th.ink}" opacity="${h === peak ? 1 : 0.7}"/>`;
+    }
+    for (const [h, label] of [[0, "12AM"], [6, "6AM"], [12, "NOON"], [18, "6PM"]]) {
+      const a = (h / 24) * 2 * Math.PI - Math.PI / 2;
+      svg += `<text x="${cx + Math.cos(a) * (r0 - 46 * u)}" y="${cx + Math.sin(a) * (r0 - 46 * u) + 10 * u}" font-family="Geist Mono" font-weight="700" font-size="${26 * u}" text-anchor="middle" fill="${th.ink}">${label}</text>`;
+    }
+    svg += "</svg>";
+    const box = el("div", { alignSelf: "center", marginTop: px(40) }); box.innerHTML = svg;
+    f.appendChild(box);
+    f.appendChild(caption(c.caption, lt, punchAt(c) + 0.4, th, 54));
+    return f;
+  },
+
+  calendar(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    f.appendChild(title(c.title, lt, 0.4, th, 96));
+    const counts = c.days, max = Math.max(...Object.values(counts));
+    const cell = 27 * u, gap = 1.5 * u;
+    const grid = el("div", { marginTop: px(50), display: "flex", flexDirection: "column", gap: `${gap * 3}px` });
+    const months = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+    const sweep = expo(win(lt, 0.9, 3.2)) * 12;
+    for (let m = 0; m < 12; m++) {
+      const row = el("div", { display: "flex", alignItems: "center", gap: `${gap}px` });
+      row.appendChild(el("span", { fontFamily: "Geist Mono", fontWeight: 700, fontSize: px(24), width: px(34), color: th.ink }, months[m]));
+      const n = new Date(Date.UTC(c.year, m + 1, 0)).getUTCDate();
+      for (let d = 1; d <= 31; d++) {
+        const key = `${c.year}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+        const v = counts[key] || 0;
+        const shown = m + d / 31 <= sweep;
+        const a = v ? 0.3 + 0.7 * Math.sqrt(v / max) : 0;
+        const hot = key === c.highlight;
+        row.appendChild(el("span", { width: `${cell}px`, height: `${cell}px`, borderRadius: px(6),
+          background: d > n ? "transparent" : shown && v ? th.fg : "rgba(0,0,0,0.14)", opacity: d > n ? 0 : shown && v ? a : 1,
+          outline: hot && shown ? `${4 * u}px solid ${th.ink}` : "none", transform: hot && shown ? "scale(1.25)" : "none" }));
+      }
+      grid.appendChild(row);
+    }
+    f.appendChild(grid);
+    f.appendChild(caption(c.caption, lt, punchAt(c) + 0.6, th, 54));
+    return f;
+  },
+
+  words(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    f.appendChild(title(c.title, lt, 0.4, th, 96));
+    const cloud = el("div", { marginTop: px(50), display: "flex", flexWrap: "wrap", gap: `${18 * u}px ${26 * u}px`, alignItems: "baseline" });
+    const max = c.words[0][1];
+    c.words.forEach(([w, n], i) => {
+      const at = 1.0 + i * BEAT / 2;
+      const p = back(clamp(win(lt, at, at + 0.4)));
+      const size = 62 + 120 * Math.sqrt(n / max);
+      const chip = el("span", { fontWeight: 900, fontSize: px(size), letterSpacing: "-0.03em", lineHeight: 1, color: i === 0 ? th.fg : th.ink,
+        transform: `scale(${p})`, display: "inline-block" }, w);
+      chip.appendChild(el("sup", { fontFamily: "Geist Mono", fontWeight: 600, fontSize: px(30), marginLeft: px(6), opacity: 0.85 }, fmt(n, "int")));
+      cloud.appendChild(chip);
+    });
+    f.appendChild(cloud);
+    f.appendChild(caption(c.caption, lt, punchAt(c) + 0.8, th, 54));
+    return f;
+  },
+
+  chat(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    f.appendChild(title(c.title, lt, 0.4, th, 96));
+    const log = el("div", { marginTop: px(50), display: "flex", flexDirection: "column", gap: px(22) });
+    c.messages.forEach((m, i) => {
+      const at = 1.0 + i * BEAT * 1.5;
+      const p = back(clamp(win(lt, at, at + 0.35)));
+      const me = m.from !== "agent";
+      const b = el("div", { alignSelf: me ? "flex-end" : "flex-start", maxWidth: "78%", padding: `${22 * u}px ${34 * u}px`,
+        borderRadius: `${44 * u}px ${44 * u}px ${me ? 10 * u : 44 * u}px ${me ? 44 * u : 10 * u}px`,
+        background: me ? th.fg : th.ink, color: me ? th.bg : th.bg, fontWeight: 800, fontSize: px(60), lineHeight: 1.15,
+        transform: `scale(${p})`, transformOrigin: me ? "right bottom" : "left bottom", display: "flex", gap: px(20), alignItems: "baseline" });
+      b.appendChild(el("span", {}, m.text));
+      if (m.count) b.appendChild(el("span", { fontFamily: "Geist Mono", fontSize: px(38), opacity: 0.8 }, `×${fmt(m.count, "int")}`));
+      log.appendChild(b);
+    });
+    f.appendChild(log);
+    f.appendChild(caption(c.caption, lt, punchAt(c) + 1.0, th, 54));
+    return f;
+  },
+
+  versus(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    f.appendChild(title(c.title, lt, 0.4, th, 96));
+    const row = el("div", { marginTop: px(80), display: "flex", gap: px(30) });
+    const max = Math.max(c.left.value, c.right.value);
+    [c.left, c.right].forEach((side, i) => {
+      const at = 1.0 + i * BAR / 2;
+      const p = expo(win(lt, at, at + 1.0));
+      const col = el("div", { flex: 1, display: "flex", flexDirection: "column", justifyContent: "flex-end", height: px(760) });
+      col.appendChild(el("div", { fontWeight: 900, fontSize: px(120), letterSpacing: "-0.05em", color: i === 0 ? th.fg : th.ink, opacity: lt > at ? 1 : 0 }, fmt(side.value * p, "int")));
+      col.appendChild(el("div", { height: `${(side.value / max) * 520 * p * u}px`, background: i === 0 ? th.fg : th.ink, borderRadius: px(24), marginTop: px(16) }));
+      col.appendChild(el("div", { fontFamily: "Geist Mono", fontWeight: 700, fontSize: px(40), marginTop: px(18), color: th.ink, opacity: lt > at ? 1 : 0 }, side.label));
+      row.appendChild(col);
+    });
+    f.appendChild(row);
+    f.appendChild(caption(c.caption, lt, punchAt(c) + 0.6, th, 54));
+    return f;
+  },
+
+  persona(c, lt, th) {
+    const f = frame(th);
+    f.appendChild(kicker(c.kicker, lt, th));
+    const p = back(clamp(win(lt, 0.6, 1.2)));
+    const badge = el("div", { marginTop: px(80), alignSelf: "flex-start", fontWeight: 900, fontSize: px(c.size || 150), lineHeight: 0.88, letterSpacing: "-0.055em",
+      color: th.bg, background: th.fg, padding: `${30 * u}px ${40 * u}px`, borderRadius: px(30), transform: `rotate(${-4 + 4 * (1 - p)}deg) scale(${p})`, transformOrigin: "left center" });
+    (c.name || []).forEach((l) => badge.appendChild(el("div", {}, l)));
+    f.appendChild(badge);
+    const traits = el("div", { marginTop: px(70), display: "flex", flexDirection: "column", gap: px(22) });
+    (c.traits || []).forEach((t, i) => {
+      const at = 1.8 + i * BEAT * 2;
+      const q = back(clamp(win(lt, at, at + 0.3)));
+      traits.appendChild(el("div", { fontWeight: 700, fontSize: px(50), lineHeight: 1.1, color: th.ink, transform: `scale(${q})`, transformOrigin: "left center" }, `✳ ${t}`));
+    });
+    f.appendChild(traits);
+    f.appendChild(caption(c.caption, lt, c.dur - 3.2, th, 54));
+    return f;
+  },
+
+  summary(c, lt, th) {
+    const f = frame(th);
+        f.appendChild(kicker(c.kicker, lt, th));
+    f.appendChild(title(c.title, lt, 0.3, th, 110));
+    const grid = el("div", { marginTop: px(50), display: "grid", gridTemplateColumns: "1fr 1fr", gap: `${54 * u}px ${30 * u}px` });
+    c.stats.forEach((s, i) => {
+      const at = 0.9 + i * BEAT / 2;
+      const p = expo(win(lt, at, at + 0.5));
+      const cellEl = el("div", { opacity: p, transform: `translateY(${(1 - p) * 40 * u}px)` });
+      cellEl.appendChild(el("div", { fontFamily: "Geist Mono", fontWeight: 600, fontSize: px(32), textTransform: "uppercase", color: th.ink, opacity: 0.9 }, s.label));
+      cellEl.appendChild(el("div", { fontWeight: 900, fontSize: px(s.value.length > 9 ? 66 : 100), lineHeight: 1, whiteSpace: "nowrap", letterSpacing: "-0.04em", color: th.fg, marginTop: px(6) }, s.value));
+      grid.appendChild(cellEl);
+    });
+    f.appendChild(grid);
+    f.appendChild(caption(c.caption, lt, 3.0, th, 54));
+    if (c.link) {  // where viewers go to make their own; keep it on every wrapped
+      const p = back(clamp(win(lt, 3.5, 3.9)));
+      f.appendChild(el("div", { alignSelf: "flex-start", marginTop: px(26), fontFamily: "Geist Mono", fontWeight: 700, fontSize: px(35),
+        color: th.bg, background: th.fg, padding: `${16 * u}px ${24 * u}px`, borderRadius: px(16), whiteSpace: "nowrap",
+        transform: `scale(${p})`, transformOrigin: "left center" }, c.link));
+    }
+    return f;
+  },
+};
+
+/* ---------- chrome: story progress bar and footer ---------- */
+function chrome(t, th) {
+  const g = el("div"); g.className = "layer";
+  const bar = el("div", { position: "absolute", left: px(40), right: px(40), top: px(70), display: "flex", gap: px(10) });
+  cards.forEach((c) => {
+    const seg = el("div", { flex: 1, height: px(9), borderRadius: px(5), background: "rgba(0,0,0,0.18)", overflow: "hidden" });
+    seg.appendChild(el("div", { height: "100%", width: `${clamp((t - c.start) / c.dur) * 100}%`, background: th.ink }));
+    bar.appendChild(seg);
+  });
+  g.appendChild(bar);
+  const head = el("div", { position: "absolute", left: px(40), right: px(40), top: px(104), display: "flex", justifyContent: "space-between",
+    fontFamily: "Geist Mono", fontWeight: 600, fontSize: px(28), color: th.ink, opacity: 0.9 });
+  head.appendChild(el("span", {}, story.title));
+  head.appendChild(el("span", {}, story.handle || ""));
+  g.appendChild(head);
+  return g;
+}
+
+function cardLayer(c, lt) {
+  const th = THEMES[c.theme % THEMES.length];
+  const layer = el("div", { background: th.bg }); layer.className = "layer";
+  layer.appendChild(shapes(c, lt, th));
+  const f = CARD[c.type](c, lt, th);
+  // Kicker stays pinned at the top; everything else is centred in the space below it.
+  const body = el("div", { flex: 1, display: "flex", flexDirection: "column", justifyContent: "center" });
+  while (f.children.length > 1) body.appendChild(f.children[1]);
+  f.appendChild(body);
+  layer.appendChild(f);
+  return { layer, th };
+}
+
+window.seek = (t) => {
+  stage.replaceChildren();
+  let i = cards.findIndex((c) => t < c.start + c.dur);
+  if (i < 0) i = cards.length - 1;
+  const c = cards[i];
+  const lt = t - c.start;
+  // Each card enters over one beat: a circle (or slab) of the new card grows over the old one.
+  const enter = i > 0 ? expo(win(lt, 0, BEAT * 1.2)) : 1;
+  if (enter < 1) stage.appendChild(cardLayer(cards[i - 1], cards[i - 1].dur + lt).layer);
+  const { layer, th } = cardLayer(c, lt);
+  if (enter < 1) {
+    const style = i % 3;
+    if (style === 0) layer.style.clipPath = `circle(${enter * 120}% at ${i % 2 ? 85 : 15}% 80%)`;
+    if (style === 1) layer.style.clipPath = `inset(${(1 - enter) * 100}% 0 0 0)`;
+    if (style === 2) layer.style.clipPath = `polygon(0 0, ${enter * 200}% 0, ${enter * 200 - 100}% 100%, 0 100%)`;
+  }
+  stage.appendChild(layer);
+  // The final card fades to its own background colour at the very end.
+  if (i === cards.length - 1) {
+    const out = win(t, c.start + c.dur - 0.5, c.start + c.dur + 1.2);
+    if (out > 0) stage.appendChild(Object.assign(el("div", { background: th.bg, opacity: out }), { className: "layer" }));
+  }
+  stage.appendChild(chrome(t, th));
+};
+window.seek(0);
+</script>
+</body>
+</html>
